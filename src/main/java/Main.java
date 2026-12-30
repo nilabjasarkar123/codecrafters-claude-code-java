@@ -11,6 +11,7 @@ import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -21,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 
 public class Main {
     private static final Pattern SKILL_ARGUMENT_PLACEHOLDER =
@@ -64,7 +66,9 @@ public class Main {
 
     private static final String LSP_SYSTEM_MESSAGE =
             "Use the LSP tool to find where a symbol is defined (goToDefinition) or referenced (findReferences). " +
-            "For both operations, provide a file path and the symbol's 1-based line and character position.";
+            "For both operations, provide a file path and the symbol's 1-based line and character position. " +
+            "New language-server diagnostics may be appended to tool results inside <new-diagnostics> tags; " +
+            "use them as feedback to identify and fix type errors, including in files you have not edited.";
 
     // LSP tool schema
     static class LSPExecuteTool {
@@ -251,10 +255,10 @@ public class Main {
         }
 
         ObjectMapper objectMapper = new ObjectMapper();
-        Map<String, Integer> documentVersions = new HashMap<>();
+        LSPState lspState = new LSPState();
 
         String answer = runAgent(client, params, objectMapper, skills,
-                readTool, writeTool, bashTool, lspClient, documentVersions);
+                readTool, writeTool, bashTool, lspClient, lspState);
         System.out.print(answer);
     }
 
@@ -267,8 +271,14 @@ public class Main {
             ChatCompletionTool writeTool,
             ChatCompletionTool bashTool,
             LSPClient lspClient,
-            Map<String, Integer> documentVersions) throws Exception {
+            LSPState lspState) throws Exception {
+        boolean polledForNextRequest = false;
         while (true) {
+            if (lspClient != null && !polledForNextRequest) {
+                pollDiagnostics(lspClient, objectMapper, lspState);
+            }
+            polledForNextRequest = false;
+
             ChatCompletion response = client.chat().completions().create(params.build());
             if (response.choices().isEmpty()) {
                 throw new RuntimeException("No choices in response");
@@ -281,6 +291,7 @@ public class Main {
                 return message.content().orElse("");
             }
 
+            List<ToolResult> toolResults = new ArrayList<>();
             for (var toolCall : toolCalls) {
                 String toolName = toolCall.function().name();
                 String argumentsJson = toolCall.function().arguments();
@@ -292,7 +303,7 @@ public class Main {
                         break;
                     case "Write":
                         result = objectMapper.readValue(argumentsJson, WriteFileTool.class)
-                                .execute(lspClient, objectMapper, documentVersions);
+                                .execute(lspClient, objectMapper, lspState.documentVersions);
                         break;
                     case "Bash":
                         result = objectMapper.readValue(argumentsJson, BashTool.class).execute();
@@ -300,19 +311,34 @@ public class Main {
                     case "Skill":
                         SkillCall skillCall = objectMapper.readValue(argumentsJson, SkillCall.class);
                         result = executeSkill(skillCall, skills, objectMapper, client, params,
-                                readTool, writeTool, bashTool, lspClient, documentVersions);
+                                readTool, writeTool, bashTool, lspClient, lspState);
                         break;
                     case "LSP":
                         LSPCall lspCall = objectMapper.readValue(argumentsJson, LSPCall.class);
-                        result = executeLSP(lspCall, lspClient, objectMapper, documentVersions);
+                        result = executeLSP(lspCall, lspClient, objectMapper, lspState.documentVersions);
                         break;
                     default:
                         throw new IllegalArgumentException("Unknown tool: " + toolName);
                 }
 
+                toolResults.add(new ToolResult(toolCall.id(), result));
+            }
+
+            if (lspClient != null) {
+                pollDiagnostics(lspClient, objectMapper, lspState);
+                polledForNextRequest = true;
+                String diagnosticFeedback = formatAndClearPendingDiagnostics(lspState);
+                if (!diagnosticFeedback.isEmpty() && !toolResults.isEmpty()) {
+                    int lastIndex = toolResults.size() - 1;
+                    ToolResult last = toolResults.get(lastIndex);
+                    toolResults.set(lastIndex, new ToolResult(last.toolCallId(), last.content() + "\n" + diagnosticFeedback));
+                }
+            }
+
+            for (ToolResult toolResult : toolResults) {
                 params.addMessage(ChatCompletionToolMessageParam.builder()
-                        .toolCallId(toolCall.id())
-                        .content(result)
+                        .toolCallId(toolResult.toolCallId())
+                        .content(toolResult.content())
                         .build());
             }
         }
@@ -328,7 +354,7 @@ public class Main {
             ChatCompletionTool writeTool,
             ChatCompletionTool bashTool,
             LSPClient lspClient,
-            Map<String, Integer> documentVersions) throws Exception {
+            LSPState lspState) throws Exception {
         Skill skill = skills.stream()
                 .filter(candidate -> candidate.name.equals(skillCall.name()))
                 .findFirst()
@@ -354,12 +380,114 @@ public class Main {
                 subagentParams.addSystemMessage(LSP_SYSTEM_MESSAGE);
             }
             String answer = runAgent(client, subagentParams, objectMapper, skills,
-                    readTool, writeTool, bashTool, lspClient, documentVersions);
+                    readTool, writeTool, bashTool, lspClient, lspState);
             return "Skill " + skill.name + " ran in a separate context and returned: " + answer;
         }
 
         params.addUserMessage(body);
         return "Skill " + skill.name + " instructions added to the conversation.";
+    }
+
+    private static void pollDiagnostics(
+            LSPClient lspClient,
+            ObjectMapper objectMapper,
+            LSPState lspState) throws Exception {
+        Map<String, Object> requestPayload = Map.of(
+                "after", lspState.notificationCursor,
+                "timeoutMs", 0
+        );
+        String responseJson = lspClient.call("notifications", objectMapper.writeValueAsString(requestPayload));
+        JsonNode response = objectMapper.readTree(responseJson);
+        if (response == null) {
+            return;
+        }
+
+        JsonNode cursorNode = response.get("cursor");
+        if (cursorNode != null && cursorNode.isIntegralNumber()) {
+            lspState.notificationCursor = cursorNode.asLong();
+        }
+
+        JsonNode notifications = response.get("notifications");
+        if (notifications == null || !notifications.isArray()) {
+            return;
+        }
+
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+        for (JsonNode notification : notifications) {
+            if (!"textDocument/publishDiagnostics".equals(notification.path("method").asText())) {
+                continue;
+            }
+            JsonNode paramsNode = notification.path("params");
+            JsonNode uriNode = paramsNode.get("uri");
+            if (uriNode == null || uriNode.isNull() || uriNode.asText().isEmpty()) {
+                continue;
+            }
+
+            String normalizedUri = normalizeFileUri(uriNode.asText());
+            JsonNode versionNode = paramsNode.get("version");
+            if (versionNode != null && !versionNode.isNull()) {
+                Integer currentVersion = lspState.documentVersions.get(normalizedUri);
+                if (!versionNode.isIntegralNumber()
+                        || currentVersion == null
+                        || versionNode.asInt() != currentVersion) {
+                    continue;
+                }
+            }
+
+            Set<String> currentIssues = new LinkedHashSet<>();
+            JsonNode diagnostics = paramsNode.get("diagnostics");
+            if (diagnostics != null && diagnostics.isArray()) {
+                for (JsonNode diagnostic : diagnostics) {
+                    JsonNode start = diagnostic.path("range").path("start");
+                    int line = start.path("line").asInt() + 1;
+                    int character = start.path("character").asInt() + 1;
+                    String message = diagnostic.path("message").asText("");
+                    currentIssues.add(String.format("[Line %d:%d] %s", line, character, message));
+                }
+            }
+
+            Set<String> previousIssues = lspState.lastDiagnostics.getOrDefault(normalizedUri, Set.of());
+            String relativePath = toRelativePath(cwd, normalizedUri);
+            for (String issue : currentIssues) {
+                if (!previousIssues.contains(issue)) {
+                    lspState.pendingDiagnostics
+                            .computeIfAbsent(relativePath, k -> new LinkedHashSet<>())
+                            .add(issue);
+                }
+            }
+
+            if (currentIssues.isEmpty()) {
+                lspState.lastDiagnostics.remove(normalizedUri);
+            } else {
+                lspState.lastDiagnostics.put(normalizedUri, currentIssues);
+            }
+        }
+    }
+
+    private static String formatAndClearPendingDiagnostics(LSPState lspState) {
+        if (lspState.pendingDiagnostics.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("<new-diagnostics>The following new diagnostic issues were detected:");
+        for (Map.Entry<String, Set<String>> entry : lspState.pendingDiagnostics.entrySet()) {
+            sb.append('\n').append(entry.getKey()).append(':');
+            for (String issue : entry.getValue()) {
+                sb.append('\n').append(issue);
+            }
+        }
+        sb.append("</new-diagnostics>");
+        lspState.pendingDiagnostics.clear();
+        return sb.toString();
+    }
+
+    private static String normalizeFileUri(String rawUri) {
+        return Path.of(URI.create(rawUri)).toAbsolutePath().normalize().toUri().toString();
+    }
+
+    private static String toRelativePath(Path cwd, String fileUri) {
+        Path targetPath = Path.of(URI.create(fileUri)).toAbsolutePath().normalize();
+        return cwd.relativize(targetPath).toString().replace('\\', '/');
     }
 
     private static String executeLSP(
@@ -607,6 +735,15 @@ public class Main {
         }
         return expandedPrompts;
     }
+
+    private static final class LSPState {
+        final Map<String, Integer> documentVersions = new HashMap<>();
+        long notificationCursor = 0;
+        final Map<String, Set<String>> lastDiagnostics = new HashMap<>();
+        final Map<String, Set<String>> pendingDiagnostics = new LinkedHashMap<>();
+    }
+
+    private record ToolResult(String toolCallId, String content) {}
 
     private record Skill(
             String name,
